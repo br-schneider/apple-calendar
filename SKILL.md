@@ -59,6 +59,39 @@ bin/cal add iCloud "Dentist" "2026-08-12 14:00" "2026-08-12 14:45"
 
 Omit it entirely and the event runs an hour.
 
+## Timezones, which matter more than they look
+
+Without `--timezone`, every time you type means this Mac's current timezone. That
+is right for everyday use and wrong for travel. Booking a 19:00 dinner in Italy
+while the Mac sits in Chicago creates a 19:00 Chicago event, which is 02:00 the
+next morning in Italy.
+
+Whenever an event happens somewhere else, pass the IANA zone of the place:
+
+```
+bin/cal add iCloud "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
+```
+
+The tool then parses the time as Rome local, stores the correct absolute
+instant, tags the event with that zone, and prints both readings so the result
+can be checked at a glance:
+
+```
+created: Tue 2026-08-11 19:00-20:30  Dinner  [iCloud]  Europe/Rome (GMT+2)
+    Tue 2026-08-11 12:00-13:30  America/Chicago (CDT), where this Mac is now
+```
+
+The flag works on read commands too, which is the natural way to look at a trip:
+
+```
+bin/cal events --from 2026-08-11 --days 3 --timezone Europe/Rome
+```
+
+Confirmation emails usually state the time in the venue's local zone, so take
+the number as written and pass the venue's timezone rather than converting by
+hand. If a booking site also shows the time in the user's home zone, use it to
+check the two-line output agrees.
+
 ## Creating events
 
 ```

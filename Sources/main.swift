@@ -16,7 +16,13 @@ func fail(_ message: String, code: Int32 = 1) -> ExitError {
     ExitError(message, code: code)
 }
 
-let localCalendar = Foundation.Calendar.current
+let homeTimeZone = TimeZone.current
+
+var workingCalendar: Foundation.Calendar = {
+    var c = Foundation.Calendar.current
+    c.timeZone = TimeZone.current
+    return c
+}()
 
 func posixFormatter(_ format: String) -> DateFormatter {
     let f = DateFormatter()
@@ -36,6 +42,9 @@ let displayDateTime = posixFormatter("EEE yyyy-MM-dd HH:mm")
 let displayDate = posixFormatter("EEE yyyy-MM-dd")
 let displayTime = posixFormatter("HH:mm")
 
+let homeDateTime = posixFormatter("EEE yyyy-MM-dd HH:mm")
+let homeTime = posixFormatter("HH:mm")
+
 let isoOut: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime]
@@ -43,12 +52,56 @@ let isoOut: ISO8601DateFormatter = {
     return f
 }()
 
+func resolveTimeZone(_ name: String) throws -> TimeZone {
+    if let zone = TimeZone(identifier: name) { return zone }
+    if let zone = TimeZone(abbreviation: name.uppercased()) { return zone }
+    let suggestions = TimeZone.knownTimeZoneIdentifiers
+        .filter { $0.range(of: name, options: .caseInsensitive) != nil }
+        .prefix(8)
+    var message = "unknown timezone '\(name)' (use an IANA identifier like Europe/Rome)"
+    if !suggestions.isEmpty {
+        message += "\ndid you mean: \(suggestions.joined(separator: ", "))"
+    }
+    throw fail(message)
+}
+
+var explicitTimeZone: TimeZone?
+
+func useTimeZone(_ zone: TimeZone) {
+    explicitTimeZone = zone
+    workingCalendar.timeZone = zone
+    for formatter in [dateTimeIn, dateTimeInT, dateOnlyIn, timeOnlyIn, displayDateTime, displayDate, displayTime] {
+        formatter.timeZone = zone
+    }
+    isoOut.timeZone = zone
+}
+
+func zoneLabel(_ zone: TimeZone, at moment: Date) -> String {
+    let abbreviation = zone.abbreviation(for: moment) ?? ""
+    return abbreviation.isEmpty ? zone.identifier : "\(zone.identifier) (\(abbreviation))"
+}
+
 func startOfDay(_ date: Date) -> Date {
-    localCalendar.startOfDay(for: date)
+    workingCalendar.startOfDay(for: date)
+}
+
+let homeCalendar: Foundation.Calendar = {
+    var c = Foundation.Calendar.current
+    c.timeZone = homeTimeZone
+    return c
+}()
+
+func allDayAnchor(_ date: Date) -> Date {
+    let parts = workingCalendar.dateComponents([.year, .month, .day], from: date)
+    var wanted = DateComponents()
+    wanted.year = parts.year
+    wanted.month = parts.month
+    wanted.day = parts.day
+    return homeCalendar.date(from: wanted) ?? homeCalendar.startOfDay(for: date)
 }
 
 func addDays(_ date: Date, _ days: Int) -> Date {
-    localCalendar.date(byAdding: .day, value: days, to: date) ?? date
+    workingCalendar.date(byAdding: .day, value: days, to: date) ?? date
 }
 
 func relativeShift(_ token: String, from base: Date) -> Date? {
@@ -64,11 +117,11 @@ func relativeShift(_ token: String, from base: Date) -> Date? {
     guard let amount = Int(group(2)) else { return nil }
     let value = sign * amount
     switch group(3).lowercased() {
-    case "d": return localCalendar.date(byAdding: .day, value: value, to: base)
-    case "w": return localCalendar.date(byAdding: .weekOfYear, value: value, to: base)
-    case "m": return localCalendar.date(byAdding: .month, value: value, to: base)
-    case "h": return localCalendar.date(byAdding: .hour, value: value, to: base)
-    case "y": return localCalendar.date(byAdding: .year, value: value, to: base)
+    case "d": return workingCalendar.date(byAdding: .day, value: value, to: base)
+    case "w": return workingCalendar.date(byAdding: .weekOfYear, value: value, to: base)
+    case "m": return workingCalendar.date(byAdding: .month, value: value, to: base)
+    case "h": return workingCalendar.date(byAdding: .hour, value: value, to: base)
+    case "y": return workingCalendar.date(byAdding: .year, value: value, to: base)
     default: return nil
     }
 }
@@ -99,8 +152,8 @@ func parseMoment(_ input: String) throws -> Date {
         let timePart = parts[1]
         let base = namedDay(dayPart) ?? relativeShift(dayPart, from: startOfDay(Date())) ?? dateOnlyIn.date(from: dayPart)
         if let base = base, let t = timeOnlyIn.date(from: timePart) {
-            let tc = localCalendar.dateComponents([.hour, .minute], from: t)
-            if let merged = localCalendar.date(bySettingHour: tc.hour ?? 0, minute: tc.minute ?? 0, second: 0, of: base) {
+            let tc = workingCalendar.dateComponents([.hour, .minute], from: t)
+            if let merged = workingCalendar.date(bySettingHour: tc.hour ?? 0, minute: tc.minute ?? 0, second: 0, of: base) {
                 return merged
             }
         }
@@ -360,6 +413,7 @@ func eventDictionary(_ event: EKEvent) -> [String: Any] {
     if let location = event.location, !location.isEmpty { dict["location"] = location }
     if let notes = event.notes, !notes.isEmpty { dict["notes"] = notes }
     if let url = event.url { dict["url"] = url.absoluteString }
+    if let zone = event.timeZone { dict["timeZone"] = zone.identifier }
     if let recurrence = describeRecurrence(event) { dict["recurrence"] = recurrence }
     if let attendees = event.attendees, !attendees.isEmpty {
         dict["attendees"] = attendees.map { attendee -> [String: Any] in
@@ -378,7 +432,7 @@ func emitJSON(_ value: Any) throws {
     print(text)
 }
 
-func formatEventLine(_ event: EKEvent, showDate: Bool) -> String {
+func eventHeadline(_ event: EKEvent, showDate: Bool) -> String {
     let when: String
     if event.isAllDay {
         when = showDate ? "\(displayDate.string(from: event.startDate)) all-day" : "all-day"
@@ -390,8 +444,23 @@ func formatEventLine(_ event: EKEvent, showDate: Bool) -> String {
     var line = "\(when)  \(event.title ?? "(untitled)")  [\(event.calendar.title)]"
     if let location = event.location, !location.isEmpty { line += " @ \(location)" }
     if describeRecurrence(event) != nil { line += " ↻" }
-    line += "\n    \(event.eventIdentifier ?? "")"
     return line
+}
+
+func formatEventLine(_ event: EKEvent, showDate: Bool) -> String {
+    eventHeadline(event, showDate: showDate) + "\n    \(event.eventIdentifier ?? "")"
+}
+
+func shiftedFromHome(_ event: EKEvent) -> Bool {
+    guard let zone = explicitTimeZone else { return false }
+    return zone.secondsFromGMT(for: event.startDate) != homeTimeZone.secondsFromGMT(for: event.startDate)
+}
+
+func homeEquivalentLine(_ event: EKEvent) -> String {
+    let span = event.isAllDay
+        ? homeDateTime.string(from: event.startDate)
+        : "\(homeDateTime.string(from: event.startDate))-\(homeTime.string(from: event.endDate))"
+    return "\(span)  \(zoneLabel(homeTimeZone, at: event.startDate)), where this Mac is now"
 }
 
 func printEvents(_ events: [EKEvent], json: Bool) throws {
@@ -491,6 +560,12 @@ func commandShow(_ store: EKEventStore, _ args: Args) throws {
         print("when:      \(displayDateTime.string(from: event.startDate)) - \(displayTime.string(from: event.endDate))")
         print("duration:  \(humanDuration(event.endDate.timeIntervalSince(event.startDate)))")
     }
+    if let zone = event.timeZone {
+        print("timezone:  \(zoneLabel(zone, at: event.startDate))")
+        if zone.secondsFromGMT(for: event.startDate) != homeTimeZone.secondsFromGMT(for: event.startDate) {
+            print("here:      \(homeEquivalentLine(event))")
+        }
+    }
     if let location = event.location, !location.isEmpty { print("location:  \(location)") }
     if let url = event.url { print("url:       \(url.absoluteString)") }
     if let recurrence = describeRecurrence(event) { print("repeats:   \(recurrence)") }
@@ -538,8 +613,8 @@ func commandAdd(_ store: EKEventStore, _ args: Args) throws {
 
     if allDay {
         event.isAllDay = true
-        event.startDate = startOfDay(start)
-        event.endDate = startOfDay(end)
+        event.startDate = allDayAnchor(start)
+        event.endDate = allDayAnchor(end)
     } else {
         event.startDate = start
         event.endDate = end
@@ -561,6 +636,9 @@ func commandAdd(_ store: EKEventStore, _ args: Args) throws {
     if let minutes = try args.int("alarm") {
         event.addAlarm(EKAlarm(relativeOffset: TimeInterval(-minutes * 60)))
     }
+    if let zone = explicitTimeZone, !event.isAllDay {
+        event.timeZone = zone
+    }
 
     do {
         try store.save(event, span: .futureEvents, commit: true)
@@ -570,9 +648,15 @@ func commandAdd(_ store: EKEventStore, _ args: Args) throws {
 
     if args.isJSON {
         try emitJSON(eventDictionary(event))
-    } else {
-        print("created: \(formatEventLine(event, showDate: true))")
+        return
     }
+    var lines = ["created: " + eventHeadline(event, showDate: true)]
+    if shiftedFromHome(event), let zone = explicitTimeZone {
+        lines[0] += "  \(zoneLabel(zone, at: event.startDate))"
+        lines.append("    " + homeEquivalentLine(event))
+    }
+    lines.append("    " + (event.eventIdentifier ?? ""))
+    print(lines.joined(separator: "\n"))
 }
 
 func commandEdit(_ store: EKEventStore, _ args: Args) throws {
@@ -596,7 +680,7 @@ func commandEdit(_ store: EKEventStore, _ args: Args) throws {
     let originalDuration = event.endDate.timeIntervalSince(event.startDate)
     if let startText = args.string("start") {
         let newStart = try parseMoment(startText)
-        event.startDate = event.isAllDay ? startOfDay(newStart) : newStart
+        event.startDate = event.isAllDay ? allDayAnchor(newStart) : newStart
         if args.string("end") == nil {
             event.endDate = event.startDate.addingTimeInterval(originalDuration)
         }
@@ -607,7 +691,7 @@ func commandEdit(_ store: EKEventStore, _ args: Args) throws {
             event.endDate = event.startDate.addingTimeInterval(duration)
         } else {
             let newEnd = try parseMoment(endText)
-            event.endDate = event.isAllDay ? startOfDay(newEnd) : newEnd
+            event.endDate = event.isAllDay ? allDayAnchor(newEnd) : newEnd
         }
         touched = true
     }
@@ -684,8 +768,8 @@ func commandFree(_ store: EKEventStore, _ args: Args) throws {
         throw fail("--between expects HH:mm-HH:mm, got '\(between)'")
     }
     func onDay(_ time: Date) -> Date {
-        let c = localCalendar.dateComponents([.hour, .minute], from: time)
-        return localCalendar.date(bySettingHour: c.hour ?? 0, minute: c.minute ?? 0, second: 0, of: day) ?? day
+        let c = workingCalendar.dateComponents([.hour, .minute], from: time)
+        return workingCalendar.date(bySettingHour: c.hour ?? 0, minute: c.minute ?? 0, second: 0, of: day) ?? day
     }
     let windowOpen = onDay(openTime)
     let windowClose = onDay(closeTime)
@@ -758,6 +842,10 @@ add options:
   --alarm MINUTES        alert this many minutes before
   --repeat RULE          FREQ=WEEKLY;BYDAY=MO,WE;COUNT=8
 
+anywhere:
+  --timezone ZONE        read and write times in ZONE (e.g. Europe/Rome)
+                         without it, times mean this Mac's current timezone
+
 dates:
   'YYYY-MM-DD HH:mm', 'YYYY-MM-DD', today, tomorrow, now, '+3d', 'tomorrow 09:30'
 durations:
@@ -768,6 +856,8 @@ examples:
   \(toolName) add iCloud "Dentist" "2026-08-12 14:00" 45m --location "Market St" --alarm 30
   \(toolName) add iCloud "Standup" "tomorrow 09:30" 15m --repeat "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
   \(toolName) free tomorrow --between 09:00-18:00 --min 45
+  \(toolName) add iCloud "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
+  \(toolName) events --from 2026-08-11 --days 3 --timezone Europe/Rome
 
 adding invitees is not supported: EventKit exposes attendees read-only
 """
@@ -786,6 +876,9 @@ func main() -> Int32 {
 
     do {
         let args = try Args(argv)
+        if let zoneName = args.string("timezone") ?? args.string("tz") {
+            useTimeZone(try resolveTimeZone(zoneName))
+        }
         let store = try grantedStore()
         switch command {
         case "calendars", "cals": try commandCalendars(store, args)

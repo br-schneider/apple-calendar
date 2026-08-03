@@ -86,6 +86,28 @@ duration or an absolute time.
 --repeat "FREQ=DAILY;INTERVAL=2"
 ```
 
+## Timezones
+
+Without `--timezone`, times mean whatever timezone the Mac is currently in. Pass
+an IANA zone for anything happening elsewhere:
+
+```
+cal add iCloud "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
+cal events --from 2026-08-11 --days 3 --timezone Europe/Rome
+```
+
+Times are parsed as local to that zone, stored as the correct absolute instant,
+and the event is tagged with the zone. Creating an event in a zone other than
+the machine's prints both readings so it can be verified:
+
+```
+created: Tue 2026-08-11 19:00-20:30  Dinner  [iCloud]  Europe/Rome (GMT+2)
+    Tue 2026-08-11 12:00-13:30  America/Chicago (CDT), where this Mac is now
+```
+
+An unrecognised zone is rejected with suggestions rather than silently falling
+back to local time.
+
 ## Repeating events
 
 `edit` and `delete` will not touch a repeating event until you say what you mean:
