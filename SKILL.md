@@ -28,6 +28,10 @@ Privacy & Security > Calendars.
 
 Run everything as `{baseDir}/bin/cal <command>`.
 
+Check `cal config` early in a session that will create events. It reports which
+calendar `add` writes to, and `add` refuses to run until that is settled. See
+[Where new events land](#where-new-events-land).
+
 ## Commands
 
 | Command | Purpose |
@@ -36,10 +40,11 @@ Run everything as `{baseDir}/bin/cal <command>`.
 | `cal events [--days N]` | What is scheduled |
 | `cal search <query>` | Find events by title, location or notes |
 | `cal show <id>` | Full detail for one event |
-| `cal add <calendar> <title> <start> [end\|duration]` | Create an event |
+| `cal add <title> <start> [end\|duration]` | Create an event |
 | `cal edit <id> [--title ...] [--start ...]` | Change an event |
 | `cal delete <id>` | Remove an event |
 | `cal free [date]` | Open slots on a day |
+| `cal config [default-calendar <name>]` | Show or set which calendar `add` writes to |
 
 Add `--json` to any read command for structured output. Every listing prints the
 event id under each entry, which is what `show`, `edit` and `delete` take.
@@ -49,12 +54,12 @@ event id under each entry, which is what `show`, `edit` and `delete` take.
 Accepted date forms: `2026-08-12 14:00`, `2026-08-12`, `today`, `tomorrow`,
 `now`, `+3d`, `tomorrow 09:30`.
 
-Durations: `30m`, `90m`, `1h`, `2h`, `1d`. The fourth argument to `add` takes
+Durations: `30m`, `90m`, `1h`, `2h`, `1d`. The third argument to `add` takes
 either an end time or a duration, so both of these work:
 
 ```
-bin/cal add iCloud "Dentist" "2026-08-12 14:00" 45m
-bin/cal add iCloud "Dentist" "2026-08-12 14:00" "2026-08-12 14:45"
+bin/cal add "Dentist" "2026-08-12 14:00" 45m
+bin/cal add "Dentist" "2026-08-12 14:00" "2026-08-12 14:45"
 ```
 
 Omit it entirely and the event runs an hour.
@@ -69,7 +74,7 @@ next morning in Italy.
 Whenever an event happens somewhere else, pass the IANA zone of the place:
 
 ```
-bin/cal add iCloud "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
+bin/cal add "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
 ```
 
 The tool then parses the time as Rome local, stores the correct absolute
@@ -95,13 +100,13 @@ check the two-line output agrees.
 ## Creating events
 
 ```
-bin/cal add iCloud "Dentist" "2026-08-12 14:00" 45m \
+bin/cal add "Dentist" "2026-08-12 14:00" 45m \
   --location "Market St" --alarm 30 --notes "bring insurance card"
 
-bin/cal add Work "Standup" "tomorrow 09:30" 15m \
+bin/cal add "Standup" "tomorrow 09:30" 15m --calendar Work \
   --repeat "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
 
-bin/cal add iCloud "Flight to SFO" 2026-09-30 --all-day
+bin/cal add "Flight to SFO" 2026-09-30 --all-day
 ```
 
 Recurrence accepts `FREQ` (DAILY, WEEKLY, MONTHLY, YEARLY), `INTERVAL`, `COUNT`,
@@ -141,8 +146,29 @@ Calendar or Exchange integration for anything that needs to send invitations.
 calendars reject writes. `cal calendars` marks each one `rw` or `ro`. Check
 before trying to write.
 
-## Picking a calendar
+## Where new events land
 
-`add` requires the calendar name because guessing wrong puts a personal event on
-a shared work calendar. Run `cal calendars` and choose deliberately. Names are
-matched case-insensitively, and a calendar id also works.
+`add` never guesses a calendar, because guessing wrong puts a personal event on
+a shared work calendar. It takes the first of these that is set:
+
+1. `--calendar NAME` on the command, for this event only
+2. the `CAL_DEFAULT_CALENDAR` environment variable
+3. `default_calendar` in `~/.config/apple-calendar/config`
+
+With none of them set, `add` refuses and says so. Set the default once:
+
+```
+bin/cal config default-calendar Personal
+```
+
+`cal config` with no arguments prints the config file path, what is in it, and
+which calendar `add` would use right now. Setting a default checks that the
+calendar exists and is writable before saving, and stores its canonical name.
+
+Do not infer a calendar from context: not from where similar events already
+sit, not from the venue, not from whether the event looks work-shaped. Matching
+a new event to its neighbours is exactly the guess that lands a personal
+evening on a shared calendar. Use the configured default, or ask.
+
+Names are matched case-insensitively, and a calendar id also works. Run
+`cal calendars` to see what is available and which ones are writable.

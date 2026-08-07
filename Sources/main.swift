@@ -238,6 +238,57 @@ final class Args {
     var isJSON: Bool { bool("json") }
 }
 
+func configPath() -> String {
+    let env = ProcessInfo.processInfo.environment
+    if let explicit = env["CAL_CONFIG"], !explicit.isEmpty { return explicit }
+    let base = env["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? (NSHomeDirectory() + "/.config")
+    return base + "/apple-calendar/config"
+}
+
+func readConfig() -> [String: String] {
+    guard let text = try? String(contentsOfFile: configPath(), encoding: .utf8) else { return [:] }
+    var settings: [String: String] = [:]
+    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty || line.hasPrefix("#") { continue }
+        let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 2, !parts[0].isEmpty else { continue }
+        settings[parts[0]] = parts[1]
+    }
+    return settings
+}
+
+func writeConfig(_ settings: [String: String]) throws {
+    let path = configPath()
+    let directory = (path as NSString).deletingLastPathComponent
+    do {
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    } catch {
+        throw fail("could not create \(directory): \(error.localizedDescription)")
+    }
+    let body = settings.keys.sorted().map { "\($0) = \(settings[$0] ?? "")" }.joined(separator: "\n")
+    do {
+        try (body + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+    } catch {
+        throw fail("could not write \(path): \(error.localizedDescription)")
+    }
+}
+
+struct DefaultCalendar {
+    let name: String
+    let source: String
+}
+
+func configuredDefaultCalendar() -> DefaultCalendar? {
+    if let name = ProcessInfo.processInfo.environment["CAL_DEFAULT_CALENDAR"], !name.isEmpty {
+        return DefaultCalendar(name: name, source: "CAL_DEFAULT_CALENDAR")
+    }
+    if let name = readConfig()["default_calendar"], !name.isEmpty {
+        return DefaultCalendar(name: name, source: configPath())
+    }
+    return nil
+}
+
 func grantedStore() throws -> EKEventStore {
     let store = EKEventStore()
     let semaphore = DispatchSemaphore(value: 0)
@@ -584,22 +635,53 @@ func commandShow(_ store: EKEventStore, _ args: Args) throws {
     print("id:        \(event.eventIdentifier ?? "")")
 }
 
-func commandAdd(_ store: EKEventStore, _ args: Args) throws {
-    let calendarName = try args.requirePositional(0, "calendar")
-    let title = try args.requirePositional(1, "title")
-    let startText = try args.requirePositional(2, "start")
+func addTargetCalendar(_ store: EKEventStore, _ args: Args) throws -> EKCalendar {
+    if let explicit = args.string("calendar") {
+        return try resolveCalendar(store, named: explicit, requireWritable: true)
+    }
+    guard let fallback = configuredDefaultCalendar() else {
+        throw fail("""
+            no calendar given and no default configured
+            set one once with: \(toolName) config default-calendar <name>
+            or pass --calendar <name> for this event
+            \(toolName) calendars lists what is available
+            """)
+    }
+    do {
+        return try resolveCalendar(store, named: fallback.name, requireWritable: true)
+    } catch let error as ExitError {
+        throw fail("default calendar (from \(fallback.source)) is unusable: \(error.message)")
+    }
+}
 
-    let calendar = try resolveCalendar(store, named: calendarName, requireWritable: true)
+func commandAdd(_ store: EKEventStore, _ args: Args) throws {
+    let title = try args.requirePositional(0, "title")
+    let startText = try args.requirePositional(1, "start")
+
+    let calendar = try addTargetCalendar(store, args)
     let event = EKEvent(eventStore: store)
     event.calendar = calendar
     event.title = title
 
     let allDay = args.bool("all-day") || args.bool("allday")
-    let start = try parseMoment(startText)
+    let start: Date
+    do {
+        start = try parseMoment(startText)
+    } catch {
+        let titleNamesACalendar = store.calendars(for: .event).contains {
+            $0.title.compare(title, options: .caseInsensitive) == .orderedSame
+        }
+        guard titleNamesACalendar else { throw error }
+        throw fail("""
+            could not read '\(startText)' as a date, and '\(title)' is the name of a calendar
+            the argument order changed: add <title> <start> [end|duration]
+            the calendar now comes from --calendar '\(title)' or from \(toolName) config default-calendar
+            """)
+    }
 
     var end: Date
-    if args.positional.count > 3 {
-        let endText = args.positional[3]
+    if args.positional.count > 2 {
+        let endText = args.positional[2]
         if let duration = parseDuration(endText) {
             end = start.addingTimeInterval(duration)
         } else {
@@ -821,6 +903,37 @@ func commandFree(_ store: EKEventStore, _ args: Args) throws {
     }
 }
 
+func commandConfig(_ args: Args) throws {
+    let path = configPath()
+    guard let key = args.positional.first else {
+        var lines = ["file: \(path)"]
+        let settings = readConfig()
+        if settings.isEmpty {
+            lines.append("  (empty)")
+        } else {
+            for name in settings.keys.sorted() { lines.append("  \(name) = \(settings[name] ?? "")") }
+        }
+        if let active = configuredDefaultCalendar() {
+            lines.append("default calendar: \(active.name)  (from \(active.source))")
+        } else {
+            lines.append("default calendar: none set, so add needs --calendar")
+        }
+        print(lines.joined(separator: "\n"))
+        return
+    }
+    guard key == "default-calendar" || key == "default_calendar" else {
+        throw fail("unknown setting '\(key)'\nknown settings: default-calendar")
+    }
+    guard args.positional.count > 1 else {
+        throw fail("usage: \(toolName) config default-calendar <name>")
+    }
+    let calendar = try resolveCalendar(try grantedStore(), named: args.positional[1], requireWritable: true)
+    var settings = readConfig()
+    settings["default_calendar"] = calendar.title
+    try writeConfig(settings)
+    print("default calendar: \(calendar.title)\nsaved to \(path)")
+}
+
 let usage = """
 \(toolName) - Apple Calendar from the command line
 
@@ -829,10 +942,17 @@ usage:
   \(toolName) events [--days N] [--from DATE] [--to DATE] [--calendar NAME] [--json]
   \(toolName) search <query> [--days N] [--from DATE] [--calendar NAME] [--json]
   \(toolName) show <event-id> [--on YYYY-MM-DD] [--json]
-  \(toolName) add <calendar> <title> <start> [end|duration] [options]
+  \(toolName) add <title> <start> [end|duration] [--calendar NAME] [options]
   \(toolName) edit <event-id> [--title T] [--start D] [--end D|DUR] [--location L] [--notes N] [--span this|future]
   \(toolName) delete <event-id> [--on YYYY-MM-DD] [--span this|future]
   \(toolName) free [date] [--between HH:mm-HH:mm] [--min MINUTES] [--calendar NAME] [--json]
+  \(toolName) config [default-calendar <name>]
+
+where new events land:
+  --calendar NAME        this event only
+  CAL_DEFAULT_CALENDAR   environment override
+  default_calendar       in \(configPath())
+  first one set wins; with none of them, add refuses rather than guessing
 
 add options:
   --all-day              make it an all-day event
@@ -852,11 +972,13 @@ durations:
   30m, 90m, 1h, 2h, 1d
 
 examples:
+  \(toolName) config default-calendar Personal
   \(toolName) events --days 3
-  \(toolName) add iCloud "Dentist" "2026-08-12 14:00" 45m --location "Market St" --alarm 30
-  \(toolName) add iCloud "Standup" "tomorrow 09:30" 15m --repeat "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
+  \(toolName) add "Dentist" "2026-08-12 14:00" 45m --location "Market St" --alarm 30
+  \(toolName) add "Standup" "tomorrow 09:30" 15m --repeat "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
+  \(toolName) add "Kickoff" "tomorrow 15:00" 1h --calendar Work
   \(toolName) free tomorrow --between 09:00-18:00 --min 45
-  \(toolName) add iCloud "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
+  \(toolName) add "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
   \(toolName) events --from 2026-08-11 --days 3 --timezone Europe/Rome
 
 adding invitees is not supported: EventKit exposes attendees read-only
@@ -878,6 +1000,10 @@ func main() -> Int32 {
         let args = try Args(argv)
         if let zoneName = args.string("timezone") ?? args.string("tz") {
             useTimeZone(try resolveTimeZone(zoneName))
+        }
+        if command == "config" {
+            try commandConfig(args)
+            return 0
         }
         let store = try grantedStore()
         switch command {

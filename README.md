@@ -47,17 +47,37 @@ make install-link
 
 That symlinks the checkout into `~/.claude/skills/apple-calendar`.
 
+## Choose where new events land
+
+`add` will not guess a calendar, so tell it once which one is yours:
+
+```
+cal config default-calendar Personal
+```
+
+That writes `default_calendar` to `~/.config/apple-calendar/config`
+(`$XDG_CONFIG_HOME/apple-calendar/config` when that is set), after checking the
+calendar exists and is writable. `cal config` on its own prints the file, its
+contents, and the calendar `add` would use right now.
+
+Per event, `--calendar NAME` wins over the config file, and the
+`CAL_DEFAULT_CALENDAR` environment variable sits between the two. With none of
+them set, `add` fails with a message rather than picking something for you.
+Guessing is the behaviour worth avoiding here: the cost of a wrong guess is a
+personal event on a calendar your colleagues can read.
+
 ## Usage
 
 ```
 cal calendars
+cal config
 cal events --days 7
 cal events --from 2026-09-01 --to 2026-09-07 --calendar Work
 cal search dentist
 cal show <event-id>
-cal add iCloud "Dentist" "2026-08-12 14:00" 45m --location "Market St" --alarm 30
-cal add Work "Standup" "tomorrow 09:30" 15m --repeat "FREQ=WEEKLY;BYDAY=MO,WE,FR"
-cal add iCloud "Conference" 2026-09-30 --all-day
+cal add "Dentist" "2026-08-12 14:00" 45m --location "Market St" --alarm 30
+cal add "Standup" "tomorrow 09:30" 15m --repeat "FREQ=WEEKLY;BYDAY=MO,WE,FR"
+cal add "Conference" 2026-09-30 --all-day
 cal edit <event-id> --start "2026-08-12 16:00"
 cal delete <event-id> --on 2026-08-12 --span this
 cal free tomorrow --between 09:00-18:00 --min 45
@@ -92,7 +112,7 @@ Without `--timezone`, times mean whatever timezone the Mac is currently in. Pass
 an IANA zone for anything happening elsewhere:
 
 ```
-cal add iCloud "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
+cal add "Dinner" "2026-08-11 19:00" 90m --timezone Europe/Rome
 cal events --from 2026-08-11 --days 3 --timezone Europe/Rome
 ```
 
